@@ -295,3 +295,141 @@ def test_high_risk_contract_assessment():
     assert r["overall_risk"] == "高风险", f"应为高风险, 实际: {r['overall_risk']}"
     assert r["high_count"] >= 3
     assert r["risk_score"] >= 9
+
+# ============================================================
+# 测试 17：一次扫描只做一次推断，报告与风险记录同源
+# ============================================================
+def test_scan_report_and_risks_share_one_inference():
+    from app.services.clause_scanner import ClauseScannerService
+    from app.services.rule_engine import calculate_overall_risk
+    from app.services.rule_set import RuleSetService
+    from app.store import store
+
+    RuleSetService().import_builtin_rules()
+    clause = ("第5条 交付与解除：乙方应于2026年12月31日前交付，交付标准未约定。"
+              "甲方有权根据自身业务需要随时单方解除本合同，无需说明理由。")
+
+    result = ClauseScannerService().scan_contract("同源推断合同", clause)
+    stored = store.find("clause_scanner", result["scan_id"])
+    findings = stored["_scan_findings"]
+    summary = calculate_overall_risk(findings)
+
+    assert result["findings_count"] == len(findings) == 2
+    assert stored["风险等级"] == summary["overall_risk"] == result["risk_summary"]["overall_risk"]
+    assert stored["扫描结果"] == f"共发现{len(findings)}项风险"
+    assert {f["rule_id"] for f in findings} == {"R007", "R008"}
+
+    # 风险记录与报告来自同一批命中，条数和规则同时对齐。
+    risks = [row for row in store.rows("risk_entry") if row.get("_scan_id") == result["scan_id"]]
+    assert len(risks) == result["findings_count"]
+    assert sorted(r["_rule_id"] for r in risks) == sorted(f["rule_id"] for f in findings)
+    assert all(r["_scan_snapshot_id"] == result["rule_snapshot"]["snapshot_id"] for r in risks)
+
+
+# ============================================================
+# 测试 18：扫描进行中停用规则，报告刷新与回执保持一致
+# ============================================================
+def test_rule_toggle_mid_scan_keeps_report_and_receipt_consistent():
+    from app.services.clause_scanner import ClauseScannerService
+    from app.services.rule_engine import build_rule_snapshot, get_effective_rules, scan_clause
+    from app.services.rule_set import RuleSetService
+    from app.store import store
+
+    import app.services.clause_scanner as scanner_module
+
+    RuleSetService().import_builtin_rules()
+    clause = ("第5条 交付与解除：乙方应于2026年12月31日前交付，交付标准未约定。"
+              "甲方有权根据自身业务需要随时单方解除本合同，无需说明理由。")
+
+    original_scan = scanner_module.scan_clause
+    calls = {"n": 0}
+
+    def toggling_scan(text, rules=None):
+        calls["n"] += 1
+        # 第一次推断已经拿到规则快照后，管理员在报告生成期间停用 R008。
+        if calls["n"] == 1:
+            RuleSetService().set_rule_enabled_by_engine_id("R008", False)
+        return original_scan(text, rules)
+
+    scanner_module.scan_clause = toggling_scan
+    try:
+        result = ClauseScannerService().scan_contract("停用测试合同", clause)
+    finally:
+        scanner_module.scan_clause = original_scan
+
+    stored = store.find("clause_scanner", result["scan_id"])
+    assert "R008" in result["rule_snapshot"]["rule_ids"]
+    assert "R008" in stored["_scan_snapshot"]["rule_ids"]
+    assert stored["风险等级"] == result["risk_summary"]["overall_risk"]
+    assert stored["扫描结果"] == result["扫描结果"] == "共发现2项风险"
+    assert [f["rule_id"] for f in stored["_scan_findings"]] == ["R007", "R008"]
+
+    # 规则已停用，后续新扫描能看到生效范围的变化。
+    names = RuleSetService().get_enabled_rule_names()
+    assert "单方解约权不平" not in names
+    after_snapshot = build_rule_snapshot(get_effective_rules())
+    assert "R008" not in after_snapshot["rule_ids"]
+
+
+# ============================================================
+# 测试 19：已完成的扫描重试原请求取回原回执，不再新增待办
+# ============================================================
+def test_scan_replay_returns_original_receipt_without_new_risks():
+    from app.services.clause_scanner import ClauseScannerService
+    from app.services.risk_entry import RiskEntryService
+    from app.services.rule_set import RuleSetService
+    from app.store import store
+
+    RuleSetService().import_builtin_rules()
+    clause = "交付标准未约定。甲方有权随时单方解除本合同。"
+    scanner = ClauseScannerService()
+
+    first = scanner.scan_contract("重试合同", clause)
+    risk_count = len(store.rows("risk_entry"))
+
+    replay = scanner.scan_contract("重试合同", clause)
+    assert replay["replayed"] is True
+    assert replay["scan_id"] == first["scan_id"]
+    assert replay["request_id"] == first["request_id"]
+    assert replay["findings_count"] == first["findings_count"]
+    assert replay["risk_entry_ids"] == first["risk_entry_ids"]
+    assert replay["rule_snapshot"] == first["rule_snapshot"]
+    assert len(store.rows("risk_entry")) == risk_count, "重试不应新增风险待办"
+
+    # 显式请求编号同样幂等。
+    again = scanner.scan_contract("重试合同", clause, request_id=first["request_id"])
+    assert again["replayed"] is True
+    assert len(store.rows("risk_entry")) == risk_count
+
+
+# ============================================================
+# 测试 20：按扫描快照处置，不误领其他轮次的条目
+# ============================================================
+def test_dispose_risks_by_report_snapshot():
+    from app.services.clause_scanner import ClauseScannerService
+    from app.services.risk_entry import RiskEntryService
+    from app.services.rule_set import RuleSetService
+    from app.store import store
+
+    RuleSetService().import_builtin_rules()
+    scanner = ClauseScannerService()
+    clause = "交付标准未约定。甲方有权随时单方解除本合同。"
+
+    first = scanner.scan_contract("快照处置合同", clause)
+    # 规则变更后以新请求编号重扫同一合同，产生新一轮命中。
+    RuleSetService().set_rule_enabled_by_engine_id("R008", False)
+    second = scanner.scan_contract("快照处置合同", clause, request_id="round-2")
+
+    assert first["rule_snapshot"]["snapshot_id"] != second["rule_snapshot"]["snapshot_id"]
+    first_risks = RiskEntryService().query_by_snapshot(first["rule_snapshot"]["snapshot_id"])
+    second_risks = RiskEntryService().query_by_snapshot(second["rule_snapshot"]["snapshot_id"])
+    assert len(first_risks) == 2
+    assert second["findings_count"] == 1
+
+    # 第一轮的两条风险都能按原快照办理。
+    for risk in first_risks:
+        disposed, message = RiskEntryService().run_action(risk["id"], "登记风险")
+        assert disposed is not None, message
+    assert len(second_risks) == 1
+    second_before = store.find("risk_entry", second_risks[0]["id"])["status"]
+    assert second_before == "草稿"

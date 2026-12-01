@@ -5,8 +5,13 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import re
+from datetime import datetime, timezone
 from typing import Any
+
+from app.store import store
 
 # 规则定义：每条规则含关键词、正则模式、风险等级和建议
 RULES: list[dict[str, Any]] = [
@@ -201,15 +206,100 @@ def get_enabled_rules() -> list[dict[str, Any]]:
     return [rule for rule in RULES if rule["enabled"]]
 
 
-def scan_clause(clause_text: str) -> list[dict[str, Any]]:
+def rule_engine_id(row: dict[str, Any]) -> str:
+    """从审查规则记录里解析对应的引擎规则 ID。
+
+    导入后的记录用「引擎规则ID」字段保存；种子数据只有「生效版本」形如
+    vR008 或「备注说明：引擎规则ID：R008」。三种来源都要认，规则名兜底。
+    """
+    explicit = row.get("引擎规则ID")
+    if explicit:
+        return str(explicit).strip()
+
+    version = str(row.get("生效版本", "")).strip()
+    match = re.fullmatch(r"v?([Rr]\d{3})", version)
+    if match:
+        return match.group(1).upper()
+
+    remark = str(row.get("备注说明", ""))
+    match = re.search(r"引擎规则ID[：:]\s*([Rr]\d{3})", remark)
+    if match:
+        return match.group(1).upper()
+
+    name = str(row.get("规则名称", ""))
+    for rule in RULES:
+        if rule["name"] == name:
+            return rule["id"]
+    return ""
+
+
+def resolve_effective_rules(rule_set_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把审查规则的启停范围折算成扫描实际可用的规则集合。
+
+    以审查规则模块的「已确认」状态为权威；模块里没有对应记录的规则，
+    回退到引擎内置的默认启用状态。返回深拷贝，保证一次扫描拿到的规则
+    组合不会被后续停用操作改写。
+    """
+    effective: dict[str, bool] = {}
+    for row in rule_set_rows:
+        engine_id = rule_engine_id(row)
+        if not engine_id:
+            continue
+        effective[engine_id] = row.get("status") == "已确认" and not row.get("abnormal")
+
+    return [
+        copy.deepcopy(rule)
+        for rule in RULES
+        if effective.get(rule["id"], rule["enabled"])
+    ]
+
+
+def get_effective_rules() -> list[dict[str, Any]]:
+    """按审查规则模块的当前启停状态，返回生效规则。"""
+    return resolve_effective_rules(store.rows("rule_set"))
+
+
+def build_rule_snapshot(
+    rules: list[dict[str, Any]],
+    scan_id: int | None = None,
+) -> dict[str, Any]:
+    """记录本次扫描实际使用的规则组合，供报告与风险记录对账。
+
+    ``snapshot_id`` 优先按扫描编号生成，保证「一次扫描一份快照」；同时保留
+    ``rule_combination`` 摘要，便于看出相同规则组合的多次扫描。
+    """
+    rule_ids = sorted(rule["id"] for rule in rules)
+    digest = hashlib.sha256(
+        "|".join(rule_ids).encode("utf-8")
+    ).hexdigest()[:12]
+    combination = f"rules-{digest}"
+    return {
+        "snapshot_id": f"scan-{scan_id}" if scan_id is not None else combination,
+        "rule_combination": combination,
+        "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "rule_ids": rule_ids,
+        "rule_names": [rule["name"] for rule in sorted(rules, key=lambda r: r["id"])],
+        "rule_count": len(rules),
+    }
+
+
+def scan_clause(
+    clause_text: str,
+    rules: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """对单条合同条款执行规则扫描，返回命中的风险列表。
+
+    ``rules`` 为空时取当前生效规则；扫描链路应先在扫描开始时把生效规则
+    固化成一份快照，再把这同一份规则同时用于报告和风险记录，避免两次匹配
+    之间规则启停变化导致报告与回执不一致。
 
     每条结果包含：规则ID、规则名称、风险等级、风险类别、命中关键词、
     命中片段、建议方案和修正方案。
     """
     findings: list[dict[str, Any]] = []
 
-    for rule in get_enabled_rules():
+    scan_rules = rules if rules is not None else get_effective_rules()
+    for rule in scan_rules:
         matched_keywords: list[str] = []
         matched_patterns: list[str] = []
         matched_excerpts: list[str] = []

@@ -1,4 +1,8 @@
-"""风险记录领域服务：接收扫描结果、触发修正建议生成、支持按合同和风险等级查询。"""
+"""风险记录领域服务：接收扫描结果、触发修正建议生成、支持按合同和风险等级查询。
+
+风险记录保留 ``_scan_id`` / ``_scan_request_id`` / ``_scan_snapshot_id``，
+法务按扫描报告对应的规则命中快照取回待处置条目，不会误领其他轮次的记录。
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -18,6 +22,7 @@ class RiskEntryService(BaseModuleService):
     NEGATIVE_ACTIONS = ["撤回记录"]
 
     def query_by_contract(self, contract_name: str) -> list[dict[str, Any]]:
+
         """按合同名称查询关联的所有风险记录。"""
         rows = store.rows(self.MODULE)
         return [
@@ -31,6 +36,20 @@ class RiskEntryService(BaseModuleService):
         return [
             row for row in rows
             if row.get("严重程度") == risk_level
+        ]
+
+    def query_by_scan(self, scan_id: int) -> list[dict[str, Any]]:
+        """取回某次扫描实际生成的风险记录。"""
+        return [
+            row for row in store.rows(self.MODULE)
+            if row.get("_scan_id") == scan_id
+        ]
+
+    def query_by_snapshot(self, snapshot_id: str) -> list[dict[str, Any]]:
+        """按扫描报告对应的规则命中快照取回风险记录。"""
+        return [
+            row for row in store.rows(self.MODULE)
+            if row.get("_scan_snapshot_id") == snapshot_id
         ]
 
     def get_risk_statistics(self) -> dict[str, Any]:
@@ -63,6 +82,19 @@ class RiskEntryService(BaseModuleService):
         return entry, msg
 
     def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+        entry = store.find(self.MODULE, entry_id)
+        if entry is None:
+            return super()._run_action(entry_id, action)
+        if action == "登记风险":
+            snapshot_id = entry.get("_scan_snapshot_id")
+            scan_id = entry.get("_scan_id")
+            if snapshot_id:
+                report = store.find("clause_scanner", int(scan_id or 0))
+                if report is None or report.get("_scan_snapshot", {}).get("snapshot_id") != snapshot_id:
+                    return None, (
+                        f"风险条目 {entry.get('登记编号', entry_id)} 不属于可处置的扫描轮次，"
+                        "请按报告对应的规则命中快照重新领取"
+                    )
         return super()._run_action(entry_id, action)
 
     def _create_replacement_suggestion(self, risk_entry: dict[str, Any]) -> None:
@@ -89,5 +121,6 @@ class RiskEntryService(BaseModuleService):
                 "abnormal": risk_entry.get("严重程度") == "高风险",
                 "_risk_id": risk_entry.get("id"),
                 "_linked_risk": risk_entry.get("登记编号", ""),
+                "_scan_snapshot_id": risk_entry.get("_scan_snapshot_id"),
             }
             repl_rows.append(repl_record)
